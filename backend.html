@@ -1,0 +1,103 @@
+import fitz  # PyMuPDF
+
+def extract_text_from_pdfs(files):
+    """Extract text from multiple PDFs and concatenate."""
+    full_text = ""
+    for file in files:
+        doc = fitz.open(stream=file.read(), filetype="pdf")
+        for page in doc:
+            full_text += page.get_text()
+        file.seek(0)  # reset file pointer for reuse if needed
+    return full_text
+
+def chunk_text(text, chunk_size=500, overlap=50):
+    """Split text into overlapping chunks for better context."""
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = min(start + chunk_size, len(text))
+        chunks.append(text[start:end])
+        start += chunk_size - overlap
+    return chunks
+import faiss
+from sentence_transformers import SentenceTransformer
+import numpy as np
+
+class SemanticSearcher:
+    def __init__(self, embedding_model_name="all-MiniLM-L6-v2"):
+        self.model = SentenceTransformer(embedding_model_name)
+        self.index = None
+        self.text_chunks = []
+
+    def build_index(self, texts):
+        embeddings = self.model.encode(texts)
+        self.text_chunks = texts
+        dim = embeddings.shape[1]
+        self.index = faiss.IndexFlatL2(dim)
+        self.index.add(np.array(embeddings).astype("float32"))
+
+    def query(self, query_text, top_k=5):
+        query_vec = self.model.encode([query_text]).astype("float32")
+        distances, indices = self.index.search(query_vec, top_k)
+        return [self.text_chunks[i] for i in indices[0]]
+import os
+import requests
+
+API_KEY = os.getenv("WATSONX_API_KEY")
+API_URL = "https://api.us-south.watsonx.ai/v1/generate"  # Adjust if IBM updates endpoint
+
+def query_watsonx(prompt):
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {API_KEY}",
+    }
+    data = {
+        "model": "mixtral-8x7b-instruct",
+        "prompt": prompt,
+        "max_tokens": 512,
+        "temperature": 0.3,
+    }
+    response = requests.post(API_URL, headers=headers, json=data)
+    response.raise_for_status()
+    result = response.json()
+    return result.get("generated_text") or result.get("choices")[0]["text"]
+from flask import Flask, request, jsonify
+from pdf_utils import extract_text_from_pdfs, chunk_text
+from vector_store import SemanticSearcher
+from llm_utils import query_watsonx
+
+app = Flask(__name__)
+
+@app.route('/upload', methods=['POST'])
+def upload_files():
+    files = request.files.getlist('files')
+    if not files:
+        return jsonify({"error": "No files provided"}), 400
+
+    full_text = extract_text_from_pdfs(files)
+    chunks = chunk_text(full_text, chunk_size=500, overlap=100)
+    searcher = SemanticSearcher()
+    searcher.build_index(chunks)
+
+    return jsonify({"message": "Files processed and indexed successfully"}), 200
+
+@app.route('/ask', methods=['POST'])
+def ask_question():
+    data = request.get_json()
+    question = data.get('question')
+    if not question:
+        return jsonify({"error": "No question provided"}), 400
+
+    relevant_chunks = searcher.query(question, top_k=5)
+    context = "\n\n".join(relevant_chunks)
+    prompt = (
+        "You are an academic assistant. Use the following context extracted from "
+        "study materials to answer the question concisely and accurately.\n\n"
+        f"Context:\n{context}\n\nQuestion: {question}\nAnswer:"
+    )
+    answer = query_watsonx(prompt)
+
+    return jsonify({"answer": answer}), 200
+
+if __name__ == '__main__':
+    app.run(debug=True)
